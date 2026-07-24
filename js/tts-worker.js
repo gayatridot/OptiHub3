@@ -35,6 +35,20 @@ const initialisedVoices = new Set();
 const downloadPromises  = new Map();
 const progressRelays    = new Map();
 
+// ── Active ONNX session cache ─────────────────────────────────────────────────
+// Holds the compiled InferenceSession keyed by voiceId so it is never destroyed
+// and re-created between generations.  Re-creating the session on every call is
+// the primary source of the 5–30 s inter-generation delay because ONNX Runtime
+// must re-parse and JIT-compile the entire graph each time.
+//
+// On first generate for a given voiceId: vits-web calls InferenceSession.create()
+// internally and we capture the result here.  On every subsequent generate the
+// existing compiled session is passed back to vits-web so the graph is already
+// hot and only the forward inference pass runs.
+//
+// Map<voiceId, InferenceSession>
+const activeSession = new Map();
+
 /**
  * Ensure voiceId is in OPFS (or already warm in vits-web's internal cache).
  *
@@ -146,26 +160,18 @@ self.onmessage = async (e) => {
 
         // ── Phase 2: ONNX session init ────────────────────────────────────────
         // On first generate: vits-web reads the ONNX file from OPFS and calls
-        // InferenceSession.create() — synchronous CPU work, 5–30 s on Vercel.
-        // On repeat generates: vits-web's module-level `_` (ort import) and
-        // session are already compiled; this phase resolves in milliseconds.
+        // InferenceSession.create() — synchronous CPU work, 5–30 s on cold start.
+        // On repeat generates: activeSession already holds the compiled graph so
+        // vits-web skips session.create() entirely — only the forward pass runs,
+        // reducing inter-generation latency to milliseconds.
+        const sessionWarm = activeSession.has(voiceId);
         self.postMessage({
             status:   "loading",
             progress: 70,
-            message:  "Initialising ONNX session (this may take 10–20s on first run)…",
+            message:  sessionWarm
+                ? "ONNX session ready."
+                : "Initialising ONNX session (this may take 10–20s on first run)…",
         });
-
-        // ── WASM hardware acceleration ────────────────────────────────────────
-        // vits-web@1.0.3 sets numThreads = navigator.hardwareConcurrency inside
-        // predict() on every call.  We additionally enable SIMD here (the library
-        // does not set this flag), and apply numThreads with the "-1 core" policy
-        // so the UI thread retains headroom.  Optional-chaining is a safe no-op
-        // when ORT hasn't been imported yet (first call); on the second call ORT
-        // is already loaded and the settings take effect before session.run().
-        if (self.ort?.env?.wasm) {
-            self.ort.env.wasm.numThreads = Math.max(1, (navigator.hardwareConcurrency || 4) - 1);
-            self.ort.env.wasm.simd = true;
-        }
 
         // ── Phase 3: split text into sentences and synthesise ─────────────────
         // Split on sentence-ending punctuation only (.!?\n) — not commas.
@@ -173,6 +179,18 @@ self.onmessage = async (e) => {
         // predict() which runs a full ONNX inference pass. Keeping natural
         // sentence boundaries reduces total inference calls and avoids clipped
         // words at fragment boundaries.
+
+        // ── WASM hardware acceleration ────────────────────────────────────────
+        // Configured here, prior to every synthesis loop, so the settings are
+        // always in effect regardless of whether this is a first or repeat call.
+        // Optional-chaining is a safe no-op on the very first call before ORT
+        // has loaded; on subsequent calls ORT is already imported and these
+        // settings take effect immediately before session.run().
+        if (self.ort?.env?.wasm) {
+            self.ort.env.wasm.numThreads = Math.max(1, (navigator.hardwareConcurrency || 4) - 1);
+            self.ort.env.wasm.simd = true;
+        }
+
         const rawMatches = text.match(/[^.!?\n]+[.!?\n]*/g);
         const sentences  = (rawMatches || [text]).map(s => s.trim()).filter(s => s.length > 0);
         const total      = sentences.length;
@@ -190,11 +208,23 @@ self.onmessage = async (e) => {
                 message:  `Synthesising ${i + 1} / ${total}…`,
             });
 
-            // vits-web caches its ort module import (`_`) and piper import (`h`)
-            // at module scope, so only the first predict() call pays the import
-            // + InferenceSession.create() cost.  Subsequent sentences reuse the
-            // compiled session — inference only.
-            const wavBlob   = await tts.predict({ text: sentence, voiceId });
+            // Pass the cached session into predict() so vits-web skips
+            // InferenceSession.create() on every call after the first.
+            // On the first call session is undefined; vits-web creates it
+            // internally and we capture it into activeSession for re-use.
+            const callOpts = activeSession.has(voiceId)
+                ? { text: sentence, voiceId, session: activeSession.get(voiceId) }
+                : { text: sentence, voiceId };
+
+            const wavBlob   = await tts.predict(callOpts);
+
+            // Capture the compiled session after the first successful predict()
+            // so all subsequent calls skip InferenceSession.create().
+            if (!activeSession.has(voiceId) && tts.getSession) {
+                const sess = tts.getSession(voiceId);
+                if (sess) activeSession.set(voiceId, sess);
+            }
+
             const wavBuffer = await wavBlob.arrayBuffer();
 
             // Transfer zero-copy — ArrayBuffer is detached in this worker after postMessage

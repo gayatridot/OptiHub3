@@ -134,6 +134,16 @@ export function initTTSPage() {
             ttsWorker = new Worker(workerUrl, { type: 'module' });
             setupWorkerHandlers();
             console.log("[TTS] Worker spawned:", workerUrl);
+
+            // ── Background preload ────────────────────────────────────────────
+            // Fire-and-forget immediately after worker creation: ask the worker
+            // to silently download & cache the default voice model into OPFS
+            // while the user reads the page and types their script.
+            // Uses en-female because it is the first <option> in the voice <select>.
+            // The worker handles this invisibly — no UI messages are posted for preload.
+            // When Generate is clicked, the worker either finds the model already cached
+            // or attaches to this in-flight download instead of starting a new fetch.
+            ttsWorker.postMessage({ action: "preload", voiceKey: "en-female" });
         } catch (err) {
             console.error("[TTS] Worker spawn failed:", err);
             ttsWorker = null;
@@ -142,17 +152,6 @@ export function initTTSPage() {
     }
 
     spawnWorker();
-
-    // ── Background preload ────────────────────────────────────────────────────
-    // Fire-and-forget: ask the worker to silently download the default voice
-    // model into OPFS while the user reads the page and types their script.
-    // Uses en-female because it is the first <option> in the voice <select>.
-    // The worker handles this invisibly — no UI messages are posted for preload.
-    // When Generate is clicked, the worker either finds the model already cached
-    // or attaches to this in-flight download instead of starting a new fetch.
-    if (ttsWorker) {
-        ttsWorker.postMessage({ action: "preload", voiceKey: "en-female" });
-    }
 
     function setupWorkerHandlers() {
         if (!ttsWorker) return;
