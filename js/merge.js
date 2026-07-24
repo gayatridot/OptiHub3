@@ -123,6 +123,7 @@ export async function initAudioVideoPage() {
             await ffmpeg.writeFile(inputAudioName, audioData);
             await ffmpeg.writeFile(inputVideoName, videoData);
 
+            // 120-second timeout: prevents indefinite blocking on corrupt/huge files.
             await ffmpeg.exec([
                 "-i", inputVideoName,
                 "-i", inputAudioName,
@@ -132,12 +133,17 @@ export async function initAudioVideoPage() {
                 "-map", "1:a:0",
                 "-shortest",
                 "output.mp4"
-            ]);
+            ], 120000);
 
             clearInterval(progressTimer);
 
             const data = await ffmpeg.readFile("output.mp4");
-            const finalBlob = new Blob([data.buffer], { type: "video/mp4" });
+            if (!data || data.byteLength === 0) {
+                throw new Error("FFmpeg produced an empty output file. Check that both files are valid.");
+            }
+            // Pass the Uint8Array directly — do NOT use data.buffer which may be a
+            // larger shared backing store and would produce a corrupt (padded) MP4.
+            const finalBlob = new Blob([data], { type: "video/mp4" });
 
             if (mergedBlobUrl) URL.revokeObjectURL(mergedBlobUrl);
             mergedBlobUrl = URL.createObjectURL(finalBlob);

@@ -100,7 +100,9 @@ export function initCompressorPage() {
         if (outputName.endsWith('.aac') || outputName.endsWith('.m4a')) blobType = "audio/mp4";
         if (outputName.endsWith('.mp3')) blobType = "audio/mp3";
         if (outputName.endsWith('.wav')) blobType = "audio/wav";
-        return new Blob([data.buffer], { type: blobType });
+        // Pass the Uint8Array directly — data.buffer may be a larger shared backing
+        // store; using it would embed extra padding bytes and corrupt the output file.
+        return new Blob([data], { type: blobType });
     }
 
     // Unified Iterative Media Encoder for Audio/Video

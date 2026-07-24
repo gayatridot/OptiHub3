@@ -5,6 +5,10 @@ export function initTTSPage() {
     const generateBtn = document.querySelector(".btn-generate");
     const downloadBtn = document.querySelector(".btn-download");
     const playBtn = document.querySelector(".play-btn");
+
+    // Disable download until audio has been fully assembled
+    if (downloadBtn) downloadBtn.disabled = true;
+
     const waveform = document.querySelector(".waveform");
     const timeSpans = document.querySelectorAll(".audio-player span");
     const currentTimeEl = timeSpans[0];
@@ -15,7 +19,7 @@ export function initTTSPage() {
     const btnFallback = document.getElementById("btn-fallback");
     const statusBanner = document.getElementById("tts-status-banner");
 
-    let chunkBuffers = [];
+    let chunkBuffers = [];     // Stores Uint8Array copies
     let combinedWavBlob = null;
     let audioEngine = new Audio();
     let generatedText = "";
@@ -54,7 +58,7 @@ export function initTTSPage() {
             });
             return ffmpegInstance;
         } catch (err) {
-            console.error("FFmpeg failed to load in TTS.", err);
+            console.error("[TTS] FFmpeg failed to load:", err);
             return null;
         }
     }
@@ -86,14 +90,13 @@ export function initTTSPage() {
 
     function startProgressTimeout() {
         clearTimeout(loadingTimeoutId);
-        // 2-minute silent-crash guard. The worker now posts download progress messages
-        // every few KB during model download, so this timer resets constantly during
-        // a legitimate download. It only fires if the worker goes fully silent
-        // (e.g. unhandled exception with no postMessage, or network dropped entirely).
+        // Resets constantly during progress events. Only triggers if worker hangs completely.
         loadingTimeoutId = setTimeout(() => {
             if (lastProgress < 100 && !fallbackMode) {
-                if (ttsWorker) ttsWorker.terminate();
-                ttsWorker = null;
+                if (ttsWorker) {
+                    ttsWorker.terminate();
+                    ttsWorker = null;
+                }
                 showError("Voice engine stopped responding. Check your connection and click Retry.");
             }
         }, 120000); // 2 minutes
@@ -101,9 +104,14 @@ export function initTTSPage() {
 
     btnRetry?.addEventListener("click", () => {
         resetUI();
-        if (ttsWorker) { ttsWorker.terminate(); ttsWorker = null; }
+        if (ttsWorker) { 
+            ttsWorker.terminate(); 
+            ttsWorker = null; 
+        }
         spawnWorker();
-        generateBtn.click();
+        if (scriptInput && scriptInput.value.trim()) {
+            generateBtn.click();
+        }
     });
 
     btnFallback?.addEventListener("click", () => {
@@ -117,8 +125,7 @@ export function initTTSPage() {
         }
     });
 
-    // Resolve worker path relative to the JS module file, not the HTML page,
-    // so it works correctly from both /html/*.html and clean-URL routes.
+    // Resolve worker path relative to JS module file
     const workerUrl = new URL('./tts-worker.js', import.meta.url).href;
     let ttsWorker = null;
 
@@ -130,24 +137,30 @@ export function initTTSPage() {
         } catch (err) {
             console.error("[TTS] Worker spawn failed:", err);
             ttsWorker = null;
+            showError("Failed to initialize TTS worker thread.");
         }
     }
 
     spawnWorker();
 
-    // Keep for compatibility (btnRetry still calls this name)
-    function fallbackToRootWorker() {
-        spawnWorker();
+    // ── Background preload ────────────────────────────────────────────────────
+    // Fire-and-forget: ask the worker to silently download the default voice
+    // model into OPFS while the user reads the page and types their script.
+    // Uses en-female because it is the first <option> in the voice <select>.
+    // The worker handles this invisibly — no UI messages are posted for preload.
+    // When Generate is clicked, the worker either finds the model already cached
+    // or attaches to this in-flight download instead of starting a new fetch.
+    if (ttsWorker) {
+        ttsWorker.postMessage({ action: "preload", voiceKey: "en-female" });
     }
 
     function setupWorkerHandlers() {
         if (!ttsWorker) return;
 
         ttsWorker.onerror = (event) => {
-            const errorMsg = event.message || "Worker script failed to load (404 or CORS). Check the console.";
+            const errorMsg = event.message || "Worker script failed to load (404 or CORS). Check browser console.";
             console.error("[TTS] Worker error:", errorMsg);
             clearTimeout(loadingTimeoutId);
-            // Restore generate button so the user isn't locked out
             if (generateBtn) {
                 generateBtn.style.display = "inline-flex";
                 generateBtn.disabled = false;
@@ -159,20 +172,24 @@ export function initTTSPage() {
         ttsWorker.onmessage = async (e) => {
             const { status, buffer, progress, error, message } = e.data;
 
-            // Reset stall timer on every progress signal
+            // Reset stall timer on active downloading/chunk generation signals
             if (status === "loading" || status === "chunk") {
                 lastProgress = progress || 0;
                 startProgressTimeout();
             }
 
-            if (status === "loading") {
-                if (generateBtn) generateBtn.textContent = `${message || "Loading..."} ${progress}%`;
+            if (status === "ready") {
+                clearTimeout(loadingTimeoutId);
+                resetUI();
+            } else if (status === "loading") {
+                if (generateBtn) generateBtn.textContent = `${message || "Loading..."} ${progress || 0}%`;
             } else if (status === "chunk") {
-                chunkBuffers.push(buffer);
-                if (generateBtn) generateBtn.textContent = `Generating... ${progress}%`;
+                const chunk = new Uint8Array(buffer);
+                chunkBuffers.push(chunk);
+                if (generateBtn) generateBtn.textContent = `Generating... ${progress || 0}%`;
 
                 if (chunkBuffers.length === 1) {
-                    const initialBlob = new Blob([buffer], { type: 'audio/wav' });
+                    const initialBlob = new Blob([chunk], { type: 'audio/wav' });
                     audioEngine.src = URL.createObjectURL(initialBlob);
                     audioEngine.load();
                     audioEngine.addEventListener("loadedmetadata", () => {
@@ -181,12 +198,11 @@ export function initTTSPage() {
                     if (previewOverlayText) previewOverlayText.textContent = subtitleToggle?.checked ? generatedText : "Voiceover streaming...";
                 }
             } else if (status === "done") {
-                // Clear stall timer immediately — don't let it fire during the WAV merge step
                 clearTimeout(loadingTimeoutId);
 
                 if (previewOverlayText) previewOverlayText.textContent = subtitleToggle?.checked ? generatedText : "Voiceover synthesized!";
 
-                // Await the full WAV assembly before enabling download (prevents race condition)
+                // Assemble master WAV file
                 combinedWavBlob = await mergeWavBuffersToMasterBlob(chunkBuffers);
 
                 if (generateBtn) {
@@ -198,22 +214,22 @@ export function initTTSPage() {
                 const currentPosition = audioEngine.currentTime;
                 const wasPlaying = !audioEngine.paused;
 
-                audioEngine.src = URL.createObjectURL(combinedWavBlob);
-                audioEngine.load();
-                audioEngine.currentTime = currentPosition;
-                if (wasPlaying) audioEngine.play();
-
-                if (downloadBtn) downloadBtn.disabled = false;
+                if (combinedWavBlob) {
+                    audioEngine.src = URL.createObjectURL(combinedWavBlob);
+                    audioEngine.load();
+                    audioEngine.currentTime = currentPosition;
+                    if (wasPlaying) audioEngine.play();
+                    if (downloadBtn) downloadBtn.disabled = false;
+                }
             } else if (status === "error") {
                 console.error("[TTS] Worker reported error:", error);
                 clearTimeout(loadingTimeoutId);
-                // Restore generate button before showing error so user can retry
                 if (generateBtn) {
                     generateBtn.style.display = "inline-flex";
                     generateBtn.disabled = false;
                     generateBtn.textContent = "Generate Audio";
                 }
-                showError(error);
+                showError(error || "An unexpected error occurred in worker.");
             }
         };
     }
@@ -244,19 +260,24 @@ export function initTTSPage() {
         const duration = audioEngine.duration || 0;
         const percent = duration > 0 ? (current / duration) * 100 : 0;
         progressFill.style.width = `${percent}%`;
-        currentTimeEl.textContent = formatTime(current);
+        if (currentTimeEl) currentTimeEl.textContent = formatTime(current);
     });
 
     audioEngine.addEventListener("ended", () => {
-        playBtn.textContent = "▶";
+        if (playBtn) playBtn.textContent = "▶";
         progressFill.style.width = "0%";
-        currentTimeEl.textContent = formatTime(0);
+        if (currentTimeEl) currentTimeEl.textContent = formatTime(0);
     });
 
     async function mergeWavBuffersToMasterBlob(buffers) {
+        if (!buffers || buffers.length === 0) return null;
+        
         const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         const decodedBuffers = await Promise.all(
-            buffers.map(buf => audioCtx.decodeAudioData(buf.slice(0)))
+            buffers.map(buf => {
+                const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+                return audioCtx.decodeAudioData(ab);
+            })
         );
 
         if (decodedBuffers.length === 0) return null;
@@ -291,18 +312,18 @@ export function initTTSPage() {
         function setUint16(data) { view.setUint16(pos, data, true); pos += 2; }
         function setUint32(data) { view.setUint32(pos, data, true); pos += 4; }
 
-        setUint32(0x46464952);
+        setUint32(0x46464952); // "RIFF"
         setUint32(length - 8);
-        setUint32(0x45564157);
-        setUint32(0x20746d66);
+        setUint32(0x45564157); // "WAVE"
+        setUint32(0x20746d66); // "fmt "
         setUint32(16);
-        setUint16(1);
+        setUint16(1);          // PCM format
         setUint16(numOfChan);
         setUint32(audioBuffer.sampleRate);
         setUint32(audioBuffer.sampleRate * 2 * numOfChan);
         setUint16(numOfChan * 2);
-        setUint16(16);
-        setUint32(0x61746164);
+        setUint16(16);         // 16-bit
+        setUint32(0x61746164); // "data"
         setUint32(length - pos - 4);
 
         for (i = 0; i < audioBuffer.numberOfChannels; i++) {
@@ -322,12 +343,12 @@ export function initTTSPage() {
     }
 
     generateBtn?.addEventListener("click", () => {
-        const text = scriptInput.value.trim();
+        const text = scriptInput ? scriptInput.value.trim() : "";
         if (!text) { alert("Please type or paste a script first."); return; }
 
         generatedText = text;
         audioEngine.pause();
-        playBtn.textContent = "▶";
+        if (playBtn) playBtn.textContent = "▶";
 
         if (fallbackMode) {
             generateBtn.disabled = true;
@@ -336,16 +357,24 @@ export function initTTSPage() {
             window.speechSynthesis.cancel();
             const utterance = new SpeechSynthesisUtterance(text);
 
-            const isFemale = voiceSelect.value.toLowerCase().includes("female");
+            const selectedOption = voiceSelect ? voiceSelect.value.toLowerCase() : "";
+            const isFemale = selectedOption.includes("female");
             const voices = window.speechSynthesis.getVoices();
+            
             if (voices.length > 0) {
-                const preferredVoice = voices.find(v => v.lang.includes("en-US") && (isFemale ? (v.name.toLowerCase().includes("female") || v.name.toLowerCase().includes("zira")) : (v.name.toLowerCase().includes("male") || v.name.toLowerCase().includes("david"))));
+                const preferredVoice = voices.find(v => 
+                    v.lang.includes("en-US") && (
+                        isFemale 
+                            ? (v.name.toLowerCase().includes("female") || v.name.toLowerCase().includes("zira")) 
+                            : (v.name.toLowerCase().includes("male") || v.name.toLowerCase().includes("david"))
+                    )
+                );
                 if (preferredVoice) utterance.voice = preferredVoice;
             }
 
             utterance.onstart = () => {
-                previewOverlayText.textContent = subtitleToggle?.checked ? generatedText : "Voiceover playing via browser...";
-                durationEl.textContent = "--:--";
+                if (previewOverlayText) previewOverlayText.textContent = subtitleToggle?.checked ? generatedText : "Voiceover playing via browser...";
+                if (durationEl) durationEl.textContent = "--:--";
             };
 
             utterance.onend = () => {
@@ -359,9 +388,9 @@ export function initTTSPage() {
 
         chunkBuffers = [];
         combinedWavBlob = null;
-        downloadBtn.disabled = true;
+        if (downloadBtn) downloadBtn.disabled = true;
 
-        const selectedOption = voiceSelect.value.toLowerCase();
+        const selectedOption = voiceSelect ? voiceSelect.value.toLowerCase() : "";
         const isHindi = selectedOption.includes("hindi");
         const isFemale = selectedOption.includes("female");
         const voiceKey = `${isHindi ? "hi" : "en"}-${isFemale ? "female" : "male"}`;
@@ -371,13 +400,16 @@ export function initTTSPage() {
         lastProgress = 0;
         startProgressTimeout();
 
+        if (!ttsWorker) {
+            spawnWorker();
+        }
+
         if (ttsWorker) {
             ttsWorker.postMessage({ action: "generate", text, voiceKey });
         }
     });
 
     playBtn?.addEventListener("click", () => {
-        // audioEngine.src is always a string; use readyState to test if media is loaded
         if (audioEngine.readyState === 0) return;
         if (!audioEngine.paused) {
             audioEngine.pause();
@@ -400,7 +432,6 @@ export function initTTSPage() {
         try {
             const ffmpeg = await getFFmpeg();
             if (ffmpeg) {
-                // Remove stale VFS files from any previous encode run
                 try { await ffmpeg.deleteFile('input.wav'); } catch (_) {}
                 try { await ffmpeg.deleteFile('output.mp3'); } catch (_) {}
                 try { await ffmpeg.deleteFile('output.aac'); } catch (_) {}
@@ -416,7 +447,7 @@ export function initTTSPage() {
                     await ffmpeg.exec(['-i', 'input.wav', '-c:a', 'libmp3lame', '-q:a', '2', 'output.mp3']);
                     finalData = await ffmpeg.readFile('output.mp3');
                 } catch (mp3Err) {
-                    console.warn("MP3 encoding failed, attempting AAC fallback:", mp3Err);
+                    console.warn("[TTS] MP3 encoding failed, attempting AAC fallback:", mp3Err);
                     try {
                         await ffmpeg.exec(['-i', 'input.wav', '-c:a', 'aac', '-b:a', '128k', 'output.aac']);
                         finalData = await ffmpeg.readFile('output.aac');
@@ -427,7 +458,8 @@ export function initTTSPage() {
                     }
                 }
 
-                const outBlob = new Blob([finalData.buffer], { type: finalType });
+                // Pass Uint8Array directly into Blob constructor (prevents WASM heap garbage padding)
+                const outBlob = new Blob([finalData], { type: finalType });
                 const outUrl = URL.createObjectURL(outBlob);
 
                 const a = document.createElement("a");
@@ -437,24 +469,23 @@ export function initTTSPage() {
                 a.click();
                 document.body.removeChild(a);
 
-                // Clean up only the file that was actually written
                 try { await ffmpeg.deleteFile('input.wav'); } catch (_) {}
                 try { await ffmpeg.deleteFile(`output.${finalExt}`); } catch (_) {}
             } else {
-                console.warn("FFmpeg not available. Downloading native WAV fallback.");
+                console.warn("[TTS] FFmpeg not available. Downloading native WAV fallback.");
                 triggerWavFallback();
             }
         } catch (err) {
-            console.error("FFmpeg compression error, falling back to WAV:", err);
+            console.error("[TTS] FFmpeg compression error, falling back to WAV:", err);
             triggerWavFallback();
         } finally {
-            // Always restore button — even if an error or early return occurred
             downloadBtn.disabled = false;
             downloadBtn.textContent = "Download MP3";
         }
     });
 
     function triggerWavFallback() {
+        if (!combinedWavBlob) return;
         const a = document.createElement("a");
         a.href = URL.createObjectURL(combinedWavBlob);
         a.download = "optihub_voiceover.wav";

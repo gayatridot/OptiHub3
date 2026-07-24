@@ -60,7 +60,16 @@ const load = async ({ coreURL: _coreURL = CORE_URL, wasmURL: _wasmURL, workerURL
     return first;
 };
 
-const exec       = ({ args, timeout = -1 }) => { ffmpeg.setTimeout(timeout); ffmpeg.exec(...args); const ret = ffmpeg.ret; ffmpeg.reset(); return ret; };
+const exec = ({ args, timeout = -1 }) => {
+    ffmpeg.setTimeout(timeout);
+    ffmpeg.exec(...args);
+    const ret = ffmpeg.ret;
+    ffmpeg.reset();
+    if (ret !== 0) {
+        throw new Error(`FFmpeg exited with code ${ret}`);
+    }
+    return ret;
+};
 const writeFile  = ({ path, data })         => { ffmpeg.FS.writeFile(path, data); return true; };
 const readFile   = ({ path, encoding })     =>   ffmpeg.FS.readFile(path, { encoding });
 const deleteFile = ({ path })               => { ffmpeg.FS.unlink(path); return true; };
