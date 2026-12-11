@@ -7,8 +7,7 @@ OptiHub3 is a modular web-based toolkit for audio/video compression, merging, an
 ---
 
 ## 📸 Project Preview
-
-<img width="1908" height="894" alt="image" src="https://github.com/user-attachments/assets/c5bd3a4a-21bd-49d2-8cf5-2cb116f511f7" />
+<img width="1891" height="809" alt="image" src="https://github.com/user-attachments/assets/30533311-272d-4105-a168-24584123de8f" />
 
 ---
 
